@@ -549,6 +549,12 @@ def idf_environment(idf_path, python):
             if env.get("PATH", "") not in value:
                 value = value + os.pathsep + env.get("PATH", "")
         env[key] = value
+    # idf_tools.py guesses the environment's folder from its own defaults, which is wrong for some installs
+    # (e.g. C:\Espressif\python_env\... when the installer put it elsewhere). idf.py refuses to run if that folder
+    # is missing, so point it at the Python find_idf() actually checked.
+    venv = os.path.dirname(os.path.dirname(python))  # ...\<env>\Scripts\python.exe -> ...\<env>
+    env["IDF_PYTHON_ENV_PATH"] = venv
+    env["PATH"] = os.path.join(venv, "Scripts") + os.pathsep + env.get("PATH", "")
     return env
 
 
