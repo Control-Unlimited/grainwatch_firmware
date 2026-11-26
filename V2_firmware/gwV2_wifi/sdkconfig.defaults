@@ -1,0 +1,5 @@
+# Settings used whenever sdkconfig is created fresh (sdkconfig itself is ignored by git).
+# Without this a new clone builds for the plain ESP32 and fails on GPIO_NUM_45.
+CONFIG_IDF_TARGET="esp32s2"
+CONFIG_ESPTOOLPY_FLASHSIZE_2MB=y
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024

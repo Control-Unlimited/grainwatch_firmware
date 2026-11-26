@@ -31,6 +31,7 @@ restored after every build. The ESP-IDF build folder (gwV2_wifi/build, ignored b
 certfile until the next build.
 """
 import binascii
+import glob
 import importlib.util
 import json
 import os
@@ -67,15 +68,18 @@ def ensure_packages():
     if sys.prefix == sys.base_prefix:  # --user is refused inside a virtual environment
         command.append("--user")
 
+    pip_env = dict(os.environ)
+    pip_env.pop("PYTHONNOUSERSITE", None)  # ESP-IDF terminals set this, and pip then refuses --user
+
     root = tk.Tk()
     root.title("GrainWatch V2 Provisioning")
     ttk.Label(root, text="Installing %s (first run only)..." % ", ".join(missing), padding=24).pack()
     root.update()
-    result = subprocess.run(command + missing, capture_output=True, text=True, creationflags=NO_WINDOW)
+    result = subprocess.run(command + missing, capture_output=True, text=True, env=pip_env, creationflags=NO_WINDOW)
     if result.returncode != 0 and "No module named pip" in (result.stderr or "") and shutil.which("uv"):
         # Environments made by uv have no pip; uv can install into them directly
         result = subprocess.run(["uv", "pip", "install", "--python", sys.executable] + missing,
-                                capture_output=True, text=True, creationflags=NO_WINDOW)
+                                capture_output=True, text=True, env=pip_env, creationflags=NO_WINDOW)
     root.destroy()
     if result.returncode != 0:
         messagebox.showerror("GrainWatch V2 Provisioning", "Couldn't install %s:\n\n%s\n\nInstall them by hand with:"
@@ -465,20 +469,67 @@ def flash_cell(port, certfile, log, cancelled):
 # Wi-Fi: ESP-IDF build and flash
 # ---------------------------------------------------------------------------------------------------------------------
 def find_idf():
-    """Returns (idf_path, python) for the ESP-IDF install, from IDF_PATH or the ESP-IDF installer's manifest."""
-    manifest = os.path.expanduser("~/.espressif/eim_idf.json")
-    if os.path.exists(manifest):
-        info = json.load(open(manifest, encoding="utf-8"))
-        installs = info.get("idfInstalled", [])
-        chosen = next((i for i in installs if i.get("id") == info.get("idfSelectedId")), installs[0] if installs else None)
-        if chosen and os.path.isdir(chosen.get("path", "")):
-            return chosen["path"], chosen.get("python") or sys.executable
-    idf_path = os.environ.get("IDF_PATH")
-    if idf_path and os.path.isdir(idf_path):
+    """
+    Returns (idf_path, python) for the ESP-IDF install. python is ESP-IDF's own virtual environment, which has click,
+    esptool and the rest of what idf.py needs. Never the Python running this window: it doesn't have them, and idf.py
+    then fails with "No module named 'click'".
+    """
+    candidates = []  # (idf_path, python it recorded, or None)
+    if os.environ.get("IDF_PATH"):  # Started from an ESP-IDF terminal
         env_python = os.environ.get("IDF_PYTHON_ENV_PATH")
-        python = os.path.join(env_python, "Scripts", "python.exe") if env_python else sys.executable
-        return idf_path, python
+        candidates.append((os.environ["IDF_PATH"], os.path.join(env_python, "Scripts", "python.exe") if env_python else None))
+    # The ESP-IDF Installation Manager records its installs in one of these, depending on its version
+    tools_dirs = [os.environ.get("IDF_TOOLS_PATH"), r"C:\Espressif\tools", os.path.expanduser("~/.espressif")]
+    for manifest in [os.path.join(d, "eim_idf.json") for d in tools_dirs if d]:
+        try:
+            info = json.load(open(manifest, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        installs = sorted(info.get("idfInstalled", []), key=lambda i: i.get("id") != info.get("idfSelectedId"))
+        candidates += [(i.get("path"), i.get("python")) for i in installs]  # The selected install first
+
+    for idf_path, python in candidates:
+        if idf_path and os.path.isdir(idf_path):
+            for guess in [python] + idf_python_guesses(idf_path):
+                guess = idf_python_exe(guess)
+                if guess and idf_python_works(guess):
+                    return idf_path, guess
+    if candidates:
+        raise ProvisionError("Found ESP-IDF (%s) but not its Python environment. Run the ESP-IDF installer again "
+                             "and repair the install." % candidates[0][0])
     raise ProvisionError("ESP-IDF not found. Install ESP-IDF v5.5 (the Wi-Fi firmware's version) or set IDF_PATH.")
+
+
+def idf_python_guesses(idf_path):
+    """Where ESP-IDF installers put their Python environments: ~/.espressif/python_env (classic), tools/python (EIM)."""
+    roots = [os.environ.get("IDF_TOOLS_PATH"), r"C:\Espressif", r"C:\Espressif\tools", os.path.expanduser("~/.espressif"),
+             os.path.dirname(os.path.dirname(idf_path))]
+    found = []
+    for root in [r for r in roots if r]:
+        for pattern in ("python_env/idf*_env/Scripts/python.exe", "python/*/venv/Scripts/python.exe",
+                        "tools/python/*/venv/Scripts/python.exe"):
+            found += glob.glob(os.path.join(root, pattern))
+    version = re.search(r"v?(\d+\.\d+)", os.path.basename(os.path.normpath(idf_path)))
+    found = sorted(set(found), reverse=True)  # Newest first
+    if version:  # Prefer an environment made for this ESP-IDF version (idf5.5_py3.11_env, python/v5.5.3/venv)
+        found.sort(key=lambda path: version.group(1) not in path)
+    return found
+
+
+def idf_python_exe(path):
+    """A recorded Python may be the exe or its environment folder."""
+    if path and os.path.isdir(path):
+        path = os.path.join(path, "Scripts", "python.exe")
+    return path if path and os.path.isfile(path) else None
+
+
+def idf_python_works(python):
+    """True if this Python can run idf.py (click is the first thing idf.py imports)."""
+    try:
+        return subprocess.run([python, "-c", "import click"], capture_output=True, timeout=30,
+                              creationflags=NO_WINDOW).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def idf_environment(idf_path, python):
