@@ -563,16 +563,32 @@ BUILD_STEP = re.compile(r"^\[(\d+)/(\d+)\]")  # ninja: [123/1500] Building C obj
 WRITE_PROGRESS = re.compile(r"Writing at 0x[0-9a-f]+\D*?(\d+)(?:\.\d+)? ?%")
 
 
-def clear_moved_build_dir(log):
+def clear_moved_build_dir(log, python=None):
     """
     Deletes gwV2_wifi/build if any of its CMake caches was made in another folder (e.g. copied from an older project).
     CMake refuses to build with such a cache. The folder is generated and ignored by git, so it is safe to remove.
     """
     build_dir = os.path.join(WIFI_DIR, "build")
-    reason = moved_build_dir_reason(build_dir)
+    reason = moved_build_dir_reason(build_dir) or other_python_reason(build_dir, python)
     if reason:
         log("%s. Clearing gwV2_wifi/build for a clean build (takes a few minutes, once)." % reason)
         shutil.rmtree(build_dir)
+
+
+def other_python_reason(build_dir, python):
+    """
+    Why build_dir was configured with a different Python than the one we'll run idf.py with, or None. idf.py refuses
+    such a folder ("Run idf.py fullclean"). Happens when the ESP-IDF terminal and this tool pick different ESP-IDF
+    Python environments, e.g. on a PC with both the classic installer and the Installation Manager.
+    """
+    cache = os.path.join(build_dir, "CMakeCache.txt")
+    if not python or not os.path.exists(cache):
+        return None
+    with open(cache, encoding="utf-8", errors="replace") as f:
+        made_with = next((line.split("=", 1)[1].strip() for line in f if line.startswith("PYTHON:")), None)
+    if made_with and os.path.normcase(os.path.normpath(made_with)) != os.path.normcase(os.path.normpath(python)):
+        return "The build folder was set up with another Python (%s)" % made_with
+    return None
 
 
 def moved_build_dir_reason(build_dir):
@@ -600,7 +616,7 @@ def flash_wifi(port, certfile, log, cancelled, progress=lambda text: None):
     idf_path, python = find_idf()
     log("ESP-IDF: %s" % idf_path)
     env = idf_environment(idf_path, python)
-    clear_moved_build_dir(log)
+    clear_moved_build_dir(log, python)
 
     template = open(WIFI_CERTFILE, "rb").read()
     try:
