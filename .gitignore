@@ -1,0 +1,5 @@
+
+# Old Bitbucket history of gwV2_cell/Code (metech/spear-controller), kept locally only
+.git-bitbucket/
+# Compiled .mpy files (provision_device.py / build_mpy.py make them)
+V2_firmware/gwV2_cell/Code/build/
