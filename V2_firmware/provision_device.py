@@ -141,6 +141,10 @@ class Cancelled(Exception):
     """The operator chose to stop."""
 
 
+class NotOnline(ProvisionError):
+    """The device was programmed fine but didn't come online while the tool was watching."""
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Doover API
 # ---------------------------------------------------------------------------------------------------------------------
@@ -508,6 +512,7 @@ class XBeeRepl:
 # What the cell firmware (gwV2_cell/Code main.py and DataTransmitter.py) prints on the way to its first reading. The
 # firmware isn't changed by this tool, so these follow its print() calls.
 BOOT_WATCH_SECONDS = 12 * 60  # initialise_network() tries for up to 120 x 5 s before it gives up
+UNPLUGGED_SECONDS = 8  # COM port gone this long after the reset = the operator unplugged the device
 BOOT_PROGRESS = (  # (console text, status shown), in the order main.py gets there
     ("Configured Analog Digital Reference", "Spear restarted and running main.py..."),
     ("[NETWORK] Waiting", "Spear connecting to the cellular network (LED flashes red/white, can take minutes)..."),
@@ -538,8 +543,8 @@ def watch_cell_boot(repl, log, cancelled, progress):
     Follows the spear's start-up after the reset until its first reading reaches the broker. DTR stays off the whole
     time: once main.py is online it checks the DTR pin (D8) and, if that reads low, sits in debug mode at "Enter
     Command:" instead of sending. If it ends up there anyway, this types "break" to start normal operation.
-    Returns "sent", "stopped" (the operator pressed Cancel; the spear is already programmed and carries on by itself)
-    or "timeout". Raises ProvisionError if the spear reports it gave up.
+    Returns "sent", "stopped" (the operator pressed Cancel; the spear is already programmed and carries on by itself),
+    "unplugged" or "timeout". Raises NotOnline if the spear reports it gave up.
     """
     baud = repl.ser.baudrate
     deadline = time.time() + BOOT_WATCH_SECONDS
@@ -548,6 +553,7 @@ def watch_cell_boot(repl, log, cancelled, progress):
     progress("Spear restarting...")
     window, line, reported = "", "", set()
     broke_debug = cert_problem = port_dropped = False
+    missing_since = None  # When the COM port disappeared from Windows' list (the device was unplugged)
     while time.time() < deadline:
         if cancelled():
             log("Stopped watching. The spear is programmed and carries on starting up by itself.")
@@ -561,8 +567,17 @@ def watch_cell_boot(repl, log, cancelled, progress):
                 log("The serial port dropped during the reset. Reopening it...")
             repl.close()
         if not repl.ser:
-            if not repl.reopen_without_dtr(baud):
-                time.sleep(1)
+            if repl.reopen_without_dtr(baud):
+                missing_since = None
+                continue
+            if repl.port in [p.device for p in list_ports.comports()]:
+                missing_since = None
+            elif missing_since is None:
+                missing_since = time.time()
+            elif time.time() - missing_since > UNPLUGGED_SECONDS:  # Longer than a reset takes: it was unplugged
+                log("The device was unplugged. Stopped watching: it is programmed and starts up by itself.")
+                return "unplugged"
+            time.sleep(1)
             continue
         if not chunk:
             continue
@@ -592,13 +607,13 @@ def watch_cell_boot(repl, log, cancelled, progress):
                     log("  spear: " + line.strip(), verbose=True)
                 if cert_problem:
                     message += "\n\nIt also reported no usable cert/certfile.json."
-                raise ProvisionError(message)
+                raise NotOnline(message)
     log("Didn't see the first reading within %d minutes. The spear is programmed; the spear's messages above show how "
         "far it got." % (BOOT_WATCH_SECONDS // 60))
     return "timeout"
 
 
-def flash_cell(port, certfile, log, cancelled, progress=lambda text: None):
+def flash_cell(port, certfile, log, cancelled, progress=lambda text: None, on_flashed=lambda: None):
     """
     Copies the compiled code and certfile onto the XBee, resets it and follows its start-up (watch_cell_boot).
     Returns watch_cell_boot()'s result: "sent", "stopped" or "timeout".
@@ -642,6 +657,7 @@ def flash_cell(port, certfile, log, cancelled, progress=lambda text: None):
         log("Files copied. Resetting the XBee...")
         repl.ser.dtr = False  # DTR off (D8 high) so main.py starts normally rather than in debug mode
         repl.ser.write(b"xbee.atcmd('FR')\r")  # Resets the module, so there is no prompt to wait for
+        on_flashed()  # Provisioning is done here; what follows only checks that the spear comes online
         return watch_cell_boot(repl, log, cancelled, progress)
     finally:
         repl.close()
@@ -1173,6 +1189,8 @@ class App:
                     _, fn, box = event
                     box["answer"] = fn()
                     box["done"].set()
+                elif kind == "notice":
+                    show_notice(self.root, event[1], event[2])
                 elif kind == "close":
                     self.root.destroy()
                     return
@@ -1284,17 +1302,31 @@ class App:
             status("Flashing on %s..." % port)
             cancelled = self.cancel_flag.is_set
             outcome = None
+            flashed = [False]
+
+            def on_flashed():
+                flashed[0] = True
+                step(4, "ok")
+                self.log("PROVISIONING COMPLETE. Now only checking that %s comes online." % serial_number)
+                self.post("notice", "Provisioning complete",
+                          "%s is provisioned. You can unplug it and move on to the next device.\n\n"
+                          "The tool is now just checking that it comes online (this can take a few minutes while it "
+                          "finds the cellular network). Unplugging it or pressing Cancel only stops that check."
+                          % serial_number)
+
             if kind == "cell":
-                outcome = flash_cell(port, certfile, self.log, cancelled, progress=status)
+                outcome = flash_cell(port, certfile, self.log, cancelled, progress=status, on_flashed=on_flashed)
             else:
                 flash_wifi(port, certfile, self.log, cancelled, progress=status)
+                self.post("notice", "Provisioning complete",
+                          "%s is provisioned. You can move on to the next device." % serial_number)
             step(4, "ok")
             if outcome == "sent":
-                status("✓  %s provisioned and sent its first reading to Doover." % serial_number, "ok")
+                status("✓  %s provisioned and online: it sent its first reading to Doover." % serial_number, "ok")
                 self.log("Done. %s is online on %s." % (serial_number, certfile["BROKER_ENDPOINT"]))
-            elif outcome in ("stopped", "timeout"):
-                status("✓  %s provisioned. Its first reading wasn't confirmed: see the log." % serial_number, "warn")
-                self.log("Done. The spear is programmed; its first reading wasn't seen here.")
+            elif outcome in ("stopped", "unplugged", "timeout"):
+                status("✓  %s provisioned. Didn't see it come online (check stopped)." % serial_number, "ok")
+                self.log("Done. The spear is programmed; the online check stopped before its first reading.")
             else:
                 status("✓  %s provisioned. It connects to Doover on its next wake." % serial_number, "ok")
                 self.log("Done. The device connects to %s on its next wake." % certfile["BROKER_ENDPOINT"])
@@ -1302,6 +1334,10 @@ class App:
             self.post("step", current[0], "fail")
             status("Stopped. Nothing more was done.", "warn")
             self.log("Stopped by the operator.")
+        except NotOnline as e:  # Programmed fine; it just didn't come online while we watched
+            status("✓  %s provisioned, but it didn't come online. See the popup." % serial_number, "warn")
+            self.log("PROVISIONED, BUT NOT ONLINE: %s" % e)
+            self.ask(lambda: messagebox.showwarning("Provisioned, but not online", str(e)))
         except LoginRequired as e:
             self.post("step", current[0], "fail")
             status("Not logged in to Doover", "fail")
@@ -1322,6 +1358,28 @@ class App:
             self.ask(lambda: messagebox.showerror("Provisioning failed", "%s: %s" % (type(e).__name__, e)))
         finally:
             self.post("done")
+
+
+def show_notice(root, title, text):
+    """A popup that doesn't block: the tool keeps working (e.g. the online check) while it is open."""
+    win = tk.Toplevel(root)
+    win.title(title)
+    win.transient(root)
+    win.resizable(False, False)
+    frame = ttk.Frame(win, padding=20)
+    frame.pack(fill="both", expand=True)
+    ttk.Label(frame, text="✓  " + title, font=("Segoe UI", 13, "bold"), foreground="#2e7d32").pack(anchor="w")
+    ttk.Label(frame, text=text, wraplength=380, justify="left").pack(anchor="w", pady=(10, 16))
+    ok = ttk.Button(frame, text="OK", command=win.destroy)
+    ok.pack(anchor="e")
+    win.bind("<Return>", lambda e: win.destroy())
+    win.bind("<Escape>", lambda e: win.destroy())
+    win.update_idletasks()
+    x = root.winfo_rootx() + (root.winfo_width() - win.winfo_width()) // 2
+    y = root.winfo_rooty() + (root.winfo_height() - win.winfo_height()) // 3
+    win.geometry("+%d+%d" % (max(x, 0), max(y, 0)))
+    win.lift()
+    ok.focus_set()
 
 
 def start_doover_login():
