@@ -425,7 +425,9 @@ class XBeeRepl:
 
                 self.log("XBee in AT command mode at %d baud (firmware %s, AP=%s, PS=%s)"
                          % (baud, at(b"VR"), at(b"AP"), at(b"PS")))
-                for command in (b"AP4", b"PS1", b"WR"):
+                # D44: buzzer pin (D4) as a low output, so the buzzer stays quiet whenever main.py isn't driving it
+                # (it floats high on the default pull-up and buzzes non-stop while the tool has main.py stopped)
+                for command in (b"AP4", b"PS1", b"D44", b"WR"):
                     reply = at(command)
                     if reply != "OK":
                         raise ProvisionError("The XBee refused AT%s (replied %r)." % (command.decode(), reply))
@@ -434,7 +436,7 @@ class XBeeRepl:
                     raise ProvisionError("The XBee didn't keep its settings: AP=%s (needs 4), PS=%s (needs 1)."
                                          % (mode, autostart))
                 at(b"CN")
-                self.log("MicroPython enabled and saved: AP=4 (REPL), PS=1 (run main.py at power-up)")
+                self.log("MicroPython enabled and saved: AP=4 (REPL), PS=1 (run main.py at power-up), buzzer pin low")
                 time.sleep(1.0)
                 return baud
             finally:
@@ -491,6 +493,7 @@ def flash_cell(port, certfile, log, cancelled):
     repl = XBeeRepl(port, log)
     try:
         repl.connect(cancelled=cancelled)
+        repl.run("from machine import Pin; Pin('D4', Pin.OUT).value(0)")  # Silence the buzzer while main.py is stopped
         repl.run("import os, xbee, ubinascii")
         repl.run("u = ubinascii.unhexlify")
         repl.run("w = lambda b: f.write(b)")
@@ -509,6 +512,7 @@ def flash_cell(port, certfile, log, cancelled):
             sent += len(data)
             log("  %d%% copied" % (100 * sent // total))
         repl.run("xbee.atcmd('PS', 1)")  # Run main at power-up
+        repl.run("xbee.atcmd('D4', 4)")  # Buzzer pin low output by default (quiet until main.py takes over)
         repl.run("xbee.atcmd('WR')")
         settings = repl.run("print(xbee.atcmd('AP'), xbee.atcmd('PS'))")
         if settings.split() != ["4", "1"]:
