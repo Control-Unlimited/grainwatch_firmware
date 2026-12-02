@@ -363,6 +363,7 @@ class XBeeRepl:
         self.port = port
         self.log = log
         self.ser = None
+        self.firmware = None  # (VR, HV) as XCTU shows them, e.g. ("11415", "4A4B"), once read
 
     def connect(self, wait_seconds=60, cancelled=lambda: False):
         """
@@ -423,8 +424,8 @@ class XBeeRepl:
                     ser.write(b"AT" + command + b"\r")
                     return self._read_until(b"\r", 2.0).strip().decode("ascii", "replace")
 
-                self.log("XBee in AT command mode at %d baud (firmware %s, AP=%s, PS=%s)"
-                         % (baud, at(b"VR"), at(b"AP"), at(b"PS")))
+                self.firmware = (at(b"VR").upper(), at(b"HV").upper())
+                self.log("XBee in AT command mode at %d baud (AP=%s, PS=%s)" % (baud, at(b"AP"), at(b"PS")))
                 # D44: buzzer pin (D4) as a low output, so the buzzer stays quiet whenever main.py isn't driving it
                 # (it floats high on the default pull-up and buzzes non-stop while the tool has main.py stopped)
                 for command in (b"AP4", b"PS1", b"D44", b"WR"):
@@ -482,19 +483,139 @@ class XBeeRepl:
         if size != str(len(data)):
             raise ProvisionError("%s is %s bytes on the XBee, expected %d" % (remote, size, len(data)))
 
+    def reopen_without_dtr(self, baud):
+        """
+        Reopens the port with DTR off from the start (a plain open asserts it). For when the reset drops the port.
+        Returns True if it opened.
+        """
+        self.close()
+        ser = serial.Serial()
+        ser.port, ser.baudrate, ser.timeout, ser.write_timeout = self.port, baud, 0.2, 5
+        ser.dtr = False  # Applied as the port opens
+        try:
+            ser.open()
+        except serial.SerialException:
+            return False
+        self.ser = ser
+        return True
+
     def close(self):
         if self.ser:
             self.ser.close()
             self.ser = None
 
 
-def flash_cell(port, certfile, log, cancelled):
+# What the cell firmware (gwV2_cell/Code main.py and DataTransmitter.py) prints on the way to its first reading. The
+# firmware isn't changed by this tool, so these follow its print() calls.
+BOOT_WATCH_SECONDS = 12 * 60  # initialise_network() tries for up to 120 x 5 s before it gives up
+BOOT_PROGRESS = (  # (console text, status shown), in the order main.py gets there
+    ("Configured Analog Digital Reference", "Spear restarted and running main.py..."),
+    ("[NETWORK] Waiting", "Spear connecting to the cellular network (LED flashes red/white, can take minutes)..."),
+    ("[I2C]", "Spear on the cellular network (LED green). Reading sensors..."),
+    ("[DEBUG] Connecting to ", "Spear connecting to the Doover broker..."),
+    ("[DEBUG] Publishing to ", "Spear sending its first reading..."),
+)
+BOOT_SENT = "[OK] Transmit Success!"  # DataTransmitter.run_session() once the broker has the reading
+BOOT_DEBUG_PROMPT = "Enter Command:"  # main.py's debug mode, entered when the DTR pin (D8) reads low
+BOOT_NO_CERTFILE = "No usable cert/certfile.json"
+BOOT_FAILURES = (  # Each ends in sleep_until_power_cycled(): the spear sleeps until it is power-cycled
+    ("Initial connection failed",
+     "The files were copied fine, but the spear couldn't connect to the cellular network (it tries for about 10 "
+     "minutes) and has gone to sleep until it's power-cycled.\n\nCheck the antenna and SIM, and that there is LTE-M "
+     "coverage here, then power-cycle the spear or provision it again."),
+    ("Initial transmission to cloud failed",
+     "The files were copied fine and the spear got onto the cellular network, but its first send to Doover failed, so "
+     "it has gone to sleep until it's power-cycled.\n\nCheck the device and its certfile on Doover (the log shows the "
+     "broker and topic it used), then provision it again."),
+    ("Power Cycle required",
+     "The files were copied fine, but the spear stopped while starting up and needs a power cycle. The log shows the "
+     "spear's own messages."),
+)
+
+
+def watch_cell_boot(repl, log, cancelled, progress):
+    """
+    Follows the spear's start-up after the reset until its first reading reaches the broker. DTR stays off the whole
+    time: once main.py is online it checks the DTR pin (D8) and, if that reads low, sits in debug mode at "Enter
+    Command:" instead of sending. If it ends up there anyway, this types "break" to start normal operation.
+    Returns "sent", "stopped" (the operator pressed Cancel; the spear is already programmed and carries on by itself)
+    or "timeout". Raises ProvisionError if the spear reports it gave up.
+    """
+    baud = repl.ser.baudrate
+    deadline = time.time() + BOOT_WATCH_SECONDS
+    log("Watching the spear start up (up to %d minutes). Cancel only stops the watching: the spear is already "
+        "programmed." % (BOOT_WATCH_SECONDS // 60))
+    progress("Spear restarting...")
+    window, line, reported = "", "", set()
+    broke_debug = cert_problem = port_dropped = False
+    while time.time() < deadline:
+        if cancelled():
+            log("Stopped watching. The spear is programmed and carries on starting up by itself.")
+            return "stopped"
+        try:
+            chunk = repl.ser.read(256).decode("utf-8", "replace") if repl.ser else ""
+        except (serial.SerialException, OSError):
+            chunk = ""
+            if not port_dropped:
+                port_dropped = True
+                log("The serial port dropped during the reset. Reopening it...")
+            repl.close()
+        if not repl.ser:
+            if not repl.reopen_without_dtr(baud):
+                time.sleep(1)
+            continue
+        if not chunk:
+            continue
+
+        line += chunk.replace("\r", "")
+        while "\n" in line:
+            text, line = line.split("\n", 1)
+            if text.strip():
+                log("  spear: " + text.strip(), verbose=True)
+        window = (window + chunk)[-4000:]  # Markers can arrive split across reads
+
+        for marker, text in BOOT_PROGRESS:
+            if marker in window and marker not in reported:
+                reported.add(marker)
+                progress(text)
+        cert_problem = cert_problem or BOOT_NO_CERTFILE in window
+        if BOOT_DEBUG_PROMPT in window and not broke_debug:
+            broke_debug = True
+            repl.ser.write(b"break\r")
+            log("The spear started in debug mode (its DTR pin read low). Typed 'break' to start normal operation.")
+        if BOOT_SENT in window:
+            log("Confirmed: the spear connected to Doover and sent its first reading.")
+            return "sent"
+        for marker, message in BOOT_FAILURES:
+            if marker in window:
+                if line.strip():
+                    log("  spear: " + line.strip(), verbose=True)
+                if cert_problem:
+                    message += "\n\nIt also reported no usable cert/certfile.json."
+                raise ProvisionError(message)
+    log("Didn't see the first reading within %d minutes. The spear is programmed; the spear's messages above show how "
+        "far it got." % (BOOT_WATCH_SECONDS // 60))
+    return "timeout"
+
+
+def flash_cell(port, certfile, log, cancelled, progress=lambda text: None):
+    """
+    Copies the compiled code and certfile onto the XBee, resets it and follows its start-up (watch_cell_boot).
+    Returns watch_cell_boot()'s result: "sent", "stopped" or "timeout".
+    """
     out_dir, files = build_cell_files(log)
     repl = XBeeRepl(port, log)
     try:
         repl.connect(cancelled=cancelled)
         repl.run("from machine import Pin; Pin('D4', Pin.OUT).value(0)")  # Silence the buzzer while main.py is stopped
         repl.run("import os, xbee, ubinascii")
+        if not repl.firmware:  # AT mode didn't answer, so read it here (atcmd gives ints; XCTU shows them in hex)
+            reply = repl.run("print('%X %X' % (xbee.atcmd('VR'), xbee.atcmd('HV')))").split()
+            repl.firmware = tuple((reply + ["?", "?"])[:2])
+        # The spear code's own version can't be read back (the compiled .mpy files carry none), so only the XBee's
+        firmware = "XBee firmware: %s (hardware %s)" % repl.firmware
+        log(firmware)
+        progress("%s. Copying the spear code..." % firmware)
         repl.run("u = ubinascii.unhexlify")
         repl.run("w = lambda b: f.write(b)")
         # Stale source copies would run instead of, or alongside, the compiled files
@@ -519,8 +640,9 @@ def flash_cell(port, certfile, log, cancelled):
             raise ProvisionError("MicroPython isn't fully enabled on the XBee (AP PS = %s, needs 4 1)." % settings)
         log("Checked: MicroPython enabled (AP=4) and set to run main.py at power-up (PS=1)")
         log("Files copied. Resetting the XBee...")
+        repl.ser.dtr = False  # DTR off (D8 high) so main.py starts normally rather than in debug mode
         repl.ser.write(b"xbee.atcmd('FR')\r")  # Resets the module, so there is no prompt to wait for
-        time.sleep(1)
+        return watch_cell_boot(repl, log, cancelled, progress)
     finally:
         repl.close()
         shutil.rmtree(out_dir, ignore_errors=True)
@@ -1161,13 +1283,21 @@ class App:
             step(4)
             status("Flashing on %s..." % port)
             cancelled = self.cancel_flag.is_set
+            outcome = None
             if kind == "cell":
-                flash_cell(port, certfile, self.log, cancelled)
+                outcome = flash_cell(port, certfile, self.log, cancelled, progress=status)
             else:
                 flash_wifi(port, certfile, self.log, cancelled, progress=status)
             step(4, "ok")
-            status("✓  %s provisioned. It connects to Doover on its next wake." % serial_number, "ok")
-            self.log("Done. The device connects to %s on its next wake." % certfile["BROKER_ENDPOINT"])
+            if outcome == "sent":
+                status("✓  %s provisioned and sent its first reading to Doover." % serial_number, "ok")
+                self.log("Done. %s is online on %s." % (serial_number, certfile["BROKER_ENDPOINT"]))
+            elif outcome in ("stopped", "timeout"):
+                status("✓  %s provisioned. Its first reading wasn't confirmed: see the log." % serial_number, "warn")
+                self.log("Done. The spear is programmed; its first reading wasn't seen here.")
+            else:
+                status("✓  %s provisioned. It connects to Doover on its next wake." % serial_number, "ok")
+                self.log("Done. The device connects to %s on its next wake." % certfile["BROKER_ENDPOINT"])
         except Cancelled:
             self.post("step", current[0], "fail")
             status("Stopped. Nothing more was done.", "warn")
