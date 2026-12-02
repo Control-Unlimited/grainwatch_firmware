@@ -38,6 +38,9 @@ import os
 import queue
 import re
 import shutil
+import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -294,6 +297,87 @@ def build_certfile(raw_bytes, expected_name, log):
     log("Certfile ready: %s as %s, publishing to %s" % (data["BROKER_ENDPOINT"], data["USERNAME"],
                                                         data["MQTT_TOPIC_TO_PUBLISH_TO"]))
     return data
+
+
+BROKER_LOGIN_WAIT_SECONDS = 180  # How long to keep retrying while Doover activates a freshly downloaded password
+BROKER_RETRY_SECONDS = 10
+CONNACK_MEANING = {1: "unsupported protocol version", 2: "client ID rejected", 3: "broker unavailable",
+                   4: "bad username or password", 5: "not authorised"}
+
+
+def try_broker_login(certfile):
+    """
+    One MQTT login to the broker exactly as the device will make it: TLS checked against the certfile's ROOT_CA, then
+    MQTT 3.1.1 CONNECT with its CLIENT_ID, USERNAME and PASSWORD. Returns (ok, reason). Raises ProvisionError if the
+    broker's certificate doesn't check out against ROOT_CA, since the device would fail on that too, every time.
+    """
+    host, port = certfile["BROKER_ENDPOINT"], int(certfile.get("BROKER_PORT", 8883))
+    try:
+        context = ssl.create_default_context(cadata=certfile["ROOT_CA"])
+    except ssl.SSLError as e:
+        raise ProvisionError("The ROOT_CA in the certfile isn't a usable certificate: %s" % e)
+
+    def field(text):
+        data = text.encode("utf-8")
+        return struct.pack("!H", len(data)) + data
+
+    body = field("MQTT") + bytes([4, 0xC2]) + struct.pack("!H", 60)  # Level 4, username + password + clean session
+    body += field(certfile["CLIENT_ID"]) + field(certfile["USERNAME"]) + field(certfile["PASSWORD"])
+    length, remaining = len(body), b""
+    while True:
+        byte, length = length % 128, length // 128
+        remaining += bytes([byte | (0x80 if length else 0)])
+        if not length:
+            break
+    try:
+        with socket.create_connection((host, port), timeout=20) as raw:
+            with context.wrap_socket(raw, server_hostname=host) as tls:
+                tls.sendall(b"\x10" + remaining + body)
+                reply = b""
+                while len(reply) < 4:
+                    chunk = tls.recv(4 - len(reply))
+                    if not chunk:
+                        return False, "the broker closed the connection after the login (it refused it)"
+                    reply += chunk
+                if reply[0] != 0x20:
+                    return False, "unexpected reply from the broker (%s)" % binascii.hexlify(reply).decode()
+                if reply[3] != 0:
+                    return False, "refused: %s" % CONNACK_MEANING.get(reply[3], "code %d" % reply[3])
+                tls.sendall(b"\xe0\x00")  # DISCONNECT, so the device's own first login isn't affected
+                return True, "accepted"
+    except ssl.SSLCertVerificationError as e:
+        raise ProvisionError("The broker's certificate (%s) doesn't check out against the certfile's ROOT_CA, so the "
+                             "device would be refused too:\n%s" % (host, e.verify_message or e))
+    except (OSError, ssl.SSLError) as e:
+        return False, "couldn't connect to %s:%d: %s" % (host, port, e)
+
+
+def check_broker_login(certfile, log, cancelled, progress=lambda text: None):
+    """
+    Logs in to the broker as the device, from this PC, before anything is flashed. Each certfile download makes a new
+    MQTT password, and the device's very first send must succeed (the cell firmware sleeps until power-cycled if it
+    fails), so this waits until the broker accepts the new password.
+    """
+    deadline = time.time() + BROKER_LOGIN_WAIT_SECONDS
+    attempt = 0
+    while True:
+        attempt += 1
+        ok, reason = try_broker_login(certfile)
+        if ok:
+            log("Broker login checked from this PC: %s accepted %s's password%s"
+                % (certfile["BROKER_ENDPOINT"], certfile["USERNAME"],
+                   "" if attempt == 1 else " (after %d tries)" % attempt))
+            return
+        log("Broker login attempt %d: %s" % (attempt, reason))
+        if time.time() + BROKER_RETRY_SECONDS > deadline:
+            raise ProvisionError("The Doover broker didn't accept this device's login, tested from this PC, within %d "
+                                 "minutes (%s). Nothing was flashed.\n\nCheck the device on Doover, then try again."
+                                 % (BROKER_LOGIN_WAIT_SECONDS // 60, reason))
+        progress("Waiting for Doover to activate the new password (try %d: %s)..." % (attempt, reason))
+        for _ in range(BROKER_RETRY_SECONDS):
+            if cancelled():
+                raise Cancelled()
+            time.sleep(1)
 
 
 def certfile_text(data):
@@ -1296,6 +1380,8 @@ class App:
             step(3)
             status("Adding root CA...")
             certfile = build_certfile(raw, serial_number, self.log)
+            status("Checking the device can log in to %s..." % certfile["BROKER_ENDPOINT"])
+            check_broker_login(certfile, self.log, self.cancel_flag.is_set, progress=status)
             step(3, "ok")
 
             step(4)
