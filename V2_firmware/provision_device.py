@@ -365,13 +365,21 @@ class XBeeRepl:
         self.ser = None
 
     def connect(self, wait_seconds=60, cancelled=lambda: False):
-        """Finds the REPL's baud rate and stops any running program. Keeps trying while the module wakes."""
+        """
+        Puts the XBee in MicroPython mode, then finds the REPL and stops any running program. Units arrive factory
+        fresh (AP=0, transparent mode, 9600 baud), so the AT command mode switch always runs first. Keeps trying
+        while the module wakes.
+        """
         deadline = time.time() + wait_seconds
         attempt = 0
+        baud_found = self.enable_micropython()
+        if not baud_found:
+            self.log("The XBee didn't answer +++. Looking for a MicroPython prompt instead...")
         while time.time() < deadline:
             if cancelled():
                 raise Cancelled()
-            for baud in REPL_BAUDS:
+            bauds = sorted(REPL_BAUDS, key=lambda b: b != baud_found)  # The baud command mode answered at first
+            for baud in bauds:
                 try:
                     self.ser = serial.Serial(self.port, baud, timeout=0.2, write_timeout=5)
                 except serial.SerialException as e:
@@ -386,9 +394,53 @@ class XBeeRepl:
             attempt += 1
             if attempt == 1:
                 self.log("No REPL yet. If the spear is asleep, power-cycle it or press reset on the dev board...")
-        raise ProvisionError("No MicroPython prompt on %s.\n\nCheck the XBee is on the dev board, powered, in "
-                             "MicroPython REPL mode (AP=4), and that this is the right COM port. If it was asleep, "
+            if not baud_found:  # Asleep or still booting: try the mode switch again on each round
+                baud_found = self.enable_micropython()
+        raise ProvisionError("No MicroPython prompt on %s, and the XBee didn't answer +++ either.\n\nCheck the XBee "
+                             "is on the dev board and powered, and that this is the right COM port. If it was asleep, "
                              "power-cycle it and try again." % self.port)
+
+    def enable_micropython(self):
+        """
+        Enters AT command mode (+++) and sets AP=4 (MicroPython REPL) and PS=1 (MicroPython runs main.py at power-up),
+        saves them with WR and reads both back. New XBees ship with AP=0 and PS=0, so this is what makes a factory
+        fresh unit provision without XCTU. Returns the baud rate it answered at, or None if it never answered +++.
+        """
+        for baud in sorted(REPL_BAUDS, key=lambda b: b != 9600):  # 9600 is the factory default
+            try:
+                ser = serial.Serial(self.port, baud, timeout=0.2, write_timeout=5)
+            except serial.SerialException as e:
+                raise ProvisionError("Could not open %s: %s" % (self.port, e))
+            try:
+                time.sleep(1.2)  # Guard time (GT, 1 s default) of silence before +++
+                ser.reset_input_buffer()
+                ser.write(b"+++")
+                self.ser = ser
+                if not self._read_until(b"OK\r", 2.5).endswith(b"OK\r"):
+                    continue
+
+                def at(command):
+                    ser.write(b"AT" + command + b"\r")
+                    return self._read_until(b"\r", 2.0).strip().decode("ascii", "replace")
+
+                self.log("XBee in AT command mode at %d baud (firmware %s, AP=%s, PS=%s)"
+                         % (baud, at(b"VR"), at(b"AP"), at(b"PS")))
+                for command in (b"AP4", b"PS1", b"WR"):
+                    reply = at(command)
+                    if reply != "OK":
+                        raise ProvisionError("The XBee refused AT%s (replied %r)." % (command.decode(), reply))
+                mode, autostart = at(b"AP"), at(b"PS")
+                if mode != "4" or autostart != "1":
+                    raise ProvisionError("The XBee didn't keep its settings: AP=%s (needs 4), PS=%s (needs 1)."
+                                         % (mode, autostart))
+                at(b"CN")
+                self.log("MicroPython enabled and saved: AP=4 (REPL), PS=1 (run main.py at power-up)")
+                time.sleep(1.0)
+                return baud
+            finally:
+                ser.close()
+                self.ser = None
+        return None
 
     def _read_until(self, marker, timeout):
         buf = b""
@@ -423,7 +475,8 @@ class XBeeRepl:
         for i in range(0, len(data), CHUNK_BYTES):
             self.run("w(u('%s'))" % binascii.hexlify(data[i:i + CHUNK_BYTES]).decode())
         self.run("f.close()")
-        size = self.run("print(os.stat('%s')[6])" % remote)
+        # XBee 3 cellular MicroPython has no os.stat; seeking to the end gives the size
+        size = self.run("f = open('%s', 'rb'); print(f.seek(0, 2)); f.close()" % remote)
         if size != str(len(data)):
             raise ProvisionError("%s is %s bytes on the XBee, expected %d" % (remote, size, len(data)))
 
@@ -457,6 +510,10 @@ def flash_cell(port, certfile, log, cancelled):
             log("  %d%% copied" % (100 * sent // total))
         repl.run("xbee.atcmd('PS', 1)")  # Run main at power-up
         repl.run("xbee.atcmd('WR')")
+        settings = repl.run("print(xbee.atcmd('AP'), xbee.atcmd('PS'))")
+        if settings.split() != ["4", "1"]:
+            raise ProvisionError("MicroPython isn't fully enabled on the XBee (AP PS = %s, needs 4 1)." % settings)
+        log("Checked: MicroPython enabled (AP=4) and set to run main.py at power-up (PS=1)")
         log("Files copied. Resetting the XBee...")
         repl.ser.write(b"xbee.atcmd('FR')\r")  # Resets the module, so there is no prompt to wait for
         time.sleep(1)
