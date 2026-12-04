@@ -331,8 +331,16 @@ class DataTransmitter(object):
         """
         mqtt_client = None
         try:
+            # mqtt.doover.com is AWS IoT Core on a custom domain. It only offers the username/password login when
+            # the client names the broker in the TLS handshake (SNI). Without it the broker answers as the generic
+            # AWS endpoint, which wants a client certificate, and resets the connection: OSError 7005 EIO on the
+            # XBee. The Wi-Fi firmware (ESP-IDF) sends SNI.
+            # Tested 02/12/2026 on XBee firmware 1141A: ussl accepts server_hostname but does NOT send SNI (hosts
+            # that refuse connections without SNI still fail with it set), so this alone does not get a spear
+            # connected. Kept so a firmware that does send it works without a code change.
+            ssl_params = dict(SSL_PARAMS, server_hostname=self.endpoint)
             mqtt_client = MQTTClient(client_id=self.client, server=self.endpoint, port=self.port,
-                                     user=self.username, password=self.password, ssl=True, ssl_params=SSL_PARAMS)
+                                     user=self.username, password=self.password, ssl=True, ssl_params=ssl_params)
             mqtt_client.set_callback(self.subscription_callback)
             self.message_count = 0
 
