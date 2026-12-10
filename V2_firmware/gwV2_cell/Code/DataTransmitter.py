@@ -26,6 +26,8 @@ import xbee
 # certificate.
 CA_FILE = "cert/root_ca.pem"
 SSL_PARAMS = {'ca_certs': CA_FILE}
+PEM_BEGIN = "-----BEGIN CERTIFICATE-----"
+PEM_END = "-----END CERTIFICATE-----"
 
 DEFAULT_BROKER_PORT = 8883  # MQTT over TLS. Used when the certfile has no BROKER_PORT
 
@@ -132,9 +134,9 @@ class DataTransmitter(object):
             dictionary_certificates = json.load(certificate_filestream)
             certificate_filestream.close()
 
-            ca_file = open(CA_FILE, "w")
-            ca_file.write(dictionary_certificates["ROOT_CA"])
-            ca_file.close()
+            if self.write_ca_file(dictionary_certificates["ROOT_CA"]) == 0:
+                print("[ERR] certfile.json ROOT_CA has no PEM certificate - the broker can't be verified")
+                return ERR
 
             self.endpoint = dictionary_certificates["BROKER_ENDPOINT"]
             self.port = int(dictionary_certificates.get("BROKER_PORT", DEFAULT_BROKER_PORT))
@@ -163,6 +165,34 @@ class DataTransmitter(object):
         except Exception as e:
             print("[ERR] Error Occurred setting up certificate files: ", e)
             return ERR
+
+    @staticmethod
+    def write_ca_file(root_ca):
+        """
+        Writes only the certificate blocks of ROOT_CA to CA_FILE. Doover's CA bundle puts a '# ...' comment line
+        before each certificate, which is valid PEM, but the XBee (firmware 1141A) fails the broker's certificate
+        check with OSError 7005 EIO when the CA file holds any text outside the BEGIN/END lines. Tested 10/12/2026:
+        the same certificates connect every time without the comments and never with them.
+        Slices are written straight to the file to keep memory use low.
+        :param root_ca: PEM text from the certfile
+        :return: number of certificates written
+        """
+        count = 0
+        ca_file = open(CA_FILE, "w")
+        try:
+            start = root_ca.find(PEM_BEGIN)
+            while start >= 0:
+                end = root_ca.find(PEM_END, start)
+                if end < 0:
+                    break
+                end += len(PEM_END)
+                ca_file.write(root_ca[start:end])
+                ca_file.write("\n")
+                count += 1
+                start = root_ca.find(PEM_BEGIN, end)
+        finally:
+            ca_file.close()
+        return count
 
     def update_battery_volt(self, battery_volt):
         """

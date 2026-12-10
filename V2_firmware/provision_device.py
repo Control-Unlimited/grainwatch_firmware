@@ -293,7 +293,7 @@ def build_certfile(raw_bytes, expected_name, log):
         raise ProvisionError("Could not download the root CA: %s" % e)
     if "-----BEGIN CERTIFICATE-----" not in root_ca:
         raise ProvisionError("ROOT_CA_URL did not return a PEM certificate.")
-    data["ROOT_CA"] = root_ca
+    data["ROOT_CA"] = fmt.certificates_only(root_ca)
     log("Certfile ready: %s as %s, publishing to %s" % (data["BROKER_ENDPOINT"], data["USERNAME"],
                                                         data["MQTT_TOPIC_TO_PUBLISH_TO"]))
     return data

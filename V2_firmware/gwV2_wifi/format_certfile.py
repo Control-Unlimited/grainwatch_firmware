@@ -13,6 +13,7 @@ Run with:  python format_certfile.py <downloaded certfile.json>
 """
 import json
 import os
+import re
 import sys
 import urllib.request
 
@@ -70,6 +71,16 @@ def check(data):
     return problems
 
 
+def certificates_only(pem_text):
+    """
+    Keeps only the BEGIN/END CERTIFICATE blocks of a CA bundle. Doover's bundle has a '# ...' comment line before
+    each certificate; that is valid PEM, but the cellular spear's XBee (firmware 1141A) fails the broker's certificate
+    check when its CA file holds any text outside those blocks.
+    """
+    blocks = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem_text, re.S)
+    return "".join(block.strip() + "\n" for block in blocks)
+
+
 def main():
     path = pick_input()
     if not path:
@@ -98,7 +109,7 @@ def main():
     if "-----BEGIN CERTIFICATE-----" not in root_ca:
         print("ROOT_CA_URL did not return a PEM certificate, nothing written.")
         return 1
-    data["ROOT_CA"] = root_ca
+    data["ROOT_CA"] = certificates_only(root_ca)
 
     with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=4)
