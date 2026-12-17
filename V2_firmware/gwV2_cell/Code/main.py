@@ -31,6 +31,8 @@ AV_VALUES = {0: 1.25, 1: 2.5, 2: 3.3, None: 2.5}
 x = xbee.XBee()
 
 TIME_OFFSET = 946648800
+# 5 s each, so 20 minutes: a new modem's first attach can take several minutes (Digi 90002258)
+FIRST_CONNECT_ATTEMPTS = 240
 
 x.atcmd('AM', 0)  # Deactivate airplane mode
 sleep_time_hours = 1  # 4 Hours of sleep (Combine with sleep_time_minutes for full sleep time)
@@ -134,7 +136,7 @@ def initialise_network():
               end="")
         attempt_counter = 0
         while not CONN.isconnected():
-            if attempt_counter > 120:
+            if attempt_counter > FIRST_CONNECT_ATTEMPTS:
                 show_error('red')
                 sleep_until_power_cycled("Initial connection failed.")
             indicator.set_led('red')

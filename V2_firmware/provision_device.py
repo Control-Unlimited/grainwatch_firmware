@@ -17,8 +17,10 @@ Provision. The tool:
   2. Downloads the device's certfile from Doover (each download adds a new MQTT key; older keys keep working).
   3. Adds the broker's CA certificate (ROOT_CA), using the same checks as format_certfile.py.
   4. Flashes the device on the chosen COM port:
-       Cellular: compiles the code in gwV2_cell/Code with mpy-cross 1.18 (same settings as build_mpy.py) and copies it
-                 plus cert/certfile.json onto the XBee through its MicroPython REPL, then resets it.
+       Cellular: compiles the code in gwV2_cell/Code with the mpy-cross that matches the XBee's MicroPython (1.18
+                 for firmware 1141x, 1.20 for 11420 and later; see MPY_CROSS) and copies it
+                 plus cert/certfile.json onto the XBee through its MicroPython REPL, saves the Telstra network
+                 settings (CELL_NETWORK_SETTINGS), then resets it.
        Wi-Fi:    puts the certfile in main/config/certfile.json, runs idf.py build flash, then puts the template back.
 
 Open it by double clicking "Provision Device.bat" next to this file (or: uv run provision_device.py). Any missing
@@ -130,6 +132,16 @@ VID_WCH = 0x1A86  # CH340 adapters
 
 REPL_BAUDS = (115200, 9600, 230400, 57600, 38400, 19200)  # Order tried when looking for the XBee's REPL
 CHUNK_BYTES = 192  # Bytes per REPL write line when copying files to the XBee
+# Cellular network settings saved on every XBee (every spear uses a Telstra M2M One SIM). From Digi's XBee 3 Cellular
+# LTE-M/NB-IoT user guide (90002258): N# and BM are ignored unless CP=1, all four take effect after a reset. Factory
+# values (CP=0 autodetect, N#=0 LTE-M with NB-IoT fallback, BM bands 1-64, AN blank) make a new module search every band
+# on both technologies, which can outlast the spear's first-connect wait.
+CELL_NETWORK_SETTINGS = (
+    ("CP", 1),  # No carrier profile: there is no Telstra one, and autodetect slows boot
+    ("N#", 2),  # LTE-M only (no NB-IoT search, which takes up to 210 s per band)
+    ("BM", 0x8000004),  # LTE-M bands 3 and 28 (bit n-1 = band n), the two Telstra LTE-M bands this module has
+    ("AN", "telstra.m2m"),  # Telstra's APN for M2M/IoT plans
+)
 
 
 class ProvisionError(Exception):
@@ -414,12 +426,62 @@ def list_serial_ports(kind):
 # ---------------------------------------------------------------------------------------------------------------------
 # Cellular: XBee 3 over its MicroPython REPL
 # ---------------------------------------------------------------------------------------------------------------------
-def build_cell_files(log):
-    """Compiles gwV2_cell/Code into a temp folder exactly as build_mpy.py does. Returns [(local, /flash path)]."""
+# The XBee only loads .mpy files in the format of its own MicroPython. Loading the wrong one stops main.py at once with
+# "ValueError: incompatible .mpy file". The tool reads the format from the XBee and builds to match:
+#   v3  MicroPython 1.9.x-1.10   (oldest XBee 3 Cellular firmware)
+#   v4  MicroPython 1.11
+#   v5  MicroPython 1.12-1.18    (1141A, 1141B: 1.18)
+#   v6  MicroPython 1.19 onwards (1141C to 1141F and 11420: 1.20; v6 has no unicode option)
+# mpy version: (mpy-cross version, extra options)
+MPY_CROSS = {
+    3: ("1.9.4", ["-mno-unicode"]),
+    4: ("1.11", ["-mno-unicode"]),
+    5: ("1.18", ["-mno-unicode"]),
+    6: ("1.20.0", []),
+}
+
+
+def mpy_cross_exe(version):
+    """
+    Returns the mpy-cross program for this version. 1.18 comes with the tool (REQUIRED_PACKAGES); any other version
+    is installed once into its own folder in the temp directory, with pip, or uv where there is no pip.
+    """
+    import mpy_cross
+    bundled = glob.glob(os.path.join(os.path.dirname(mpy_cross.__file__), "mpy-cross*"))
+    if version == MPY_CROSS[5][0] and bundled:
+        return bundled[0]
+    folder = os.path.join(tempfile.gettempdir(), "gw_mpy_cross_" + version)
+    found = glob.glob(os.path.join(folder, "mpy_cross", "mpy-cross*"))
+    if not found:
+        package = "mpy-cross==" + version
+        python = sys.executable
+        if python.lower().endswith("pythonw.exe") and os.path.exists(python[:-5] + ".exe"):
+            python = python[:-5] + ".exe"
+        result = subprocess.run([python, "-m", "pip", "install", "--disable-pip-version-check", "--target", folder,
+                                 package], capture_output=True, text=True, creationflags=NO_WINDOW)
+        if result.returncode != 0 and shutil.which("uv"):
+            result = subprocess.run(["uv", "pip", "install", "--target", folder, package],
+                                    capture_output=True, text=True, creationflags=NO_WINDOW)
+        found = glob.glob(os.path.join(folder, "mpy_cross", "mpy-cross*"))
+        if not found:
+            raise ProvisionError("Couldn't install %s, which this XBee's firmware needs:\n\n%s"
+                                 % (package, (result.stderr or result.stdout)[-800:]))
+    return found[0]
+
+
+def build_cell_files(log, mpy_version=5):
+    """
+    Compiles gwV2_cell/Code into a temp folder as build_mpy.py does, in the .mpy format the XBee loads (mpy_version,
+    from xbee_mpy_version). Returns (folder, [(local, /flash path)]).
+    """
     spec = importlib.util.spec_from_file_location("build_mpy", os.path.join(CELL_DIR, "build_mpy.py"))
     build_mpy = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(build_mpy)
-    import mpy_cross
+    if mpy_version not in MPY_CROSS:
+        raise ProvisionError("This XBee's MicroPython loads .mpy version %s, which the tool can't build yet (it knows "
+                             "versions %s)." % (mpy_version, ", ".join(str(v) for v in MPY_CROSS)))
+    version, options = MPY_CROSS[mpy_version]
+    exe = mpy_cross_exe(version)
 
     out_dir = tempfile.mkdtemp(prefix="gw_mpy_")
     files = []
@@ -427,14 +489,29 @@ def build_cell_files(log):
         source = os.path.join(build_mpy.CODE_DIR, module + ".py")
         target = os.path.join(out_dir, module + ".mpy")
         os.makedirs(os.path.dirname(target), exist_ok=True)
-        process = mpy_cross.run("-mno-unicode", "-s", "/flash/%s.py" % module, "-o", target, source,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        output = process.communicate()[0].decode().strip()
+        process = subprocess.run([exe] + options + ["-s", "/flash/%s.py" % module, "-o", target, source],
+                                 capture_output=True, text=True, creationflags=NO_WINDOW)
+        output = (process.stdout + process.stderr).strip()
         if process.returncode != 0 or output:
             raise ProvisionError("mpy-cross failed on %s.py:\n%s" % (module, output))
         files.append((target, "/flash/%s.mpy" % module))
-        log("Compiled %s.mpy (%d bytes)" % (module, os.path.getsize(target)))
+        log("Compiled %s.mpy (%d bytes, mpy-cross %s)" % (module, os.path.getsize(target), version))
     return out_dir, files
+
+
+def xbee_mpy_version(repl):
+    """
+    Returns (.mpy version the XBee loads, MicroPython version text). Digi's build gives sys.implementation as a plain
+    tuple, e.g. ('micropython', (1, 20, 0), 'XBC LTE-M/NB-IoT Global with EFR32MG', 262) on firmware 11420, so it is
+    read by position. The 4th item (_mpy) holds the .mpy version in its low byte; 1.18 (.mpy v5) doesn't have it.
+    """
+    reply = repl.run("import sys; v = sys.implementation; print(v[3] & 0xff if len(v) > 3 else 0, "
+                     "'.'.join(str(n) for n in v[1]))").split()
+    mpy, micropython = int(reply[0]), reply[1]
+    if not mpy:  # Before _mpy existed: work it out from the MicroPython version
+        release = tuple(int(n) for n in micropython.split(".")[:2])
+        mpy = 3 if release < (1, 11) else 4 if release < (1, 12) else 5 if release < (1, 19) else 6
+    return mpy, micropython
 
 
 def quiet(statement):
@@ -595,7 +672,7 @@ class XBeeRepl:
 
 # What the cell firmware (gwV2_cell/Code main.py and DataTransmitter.py) prints on the way to its first reading. The
 # firmware isn't changed by this tool, so these follow its print() calls.
-BOOT_WATCH_SECONDS = 12 * 60  # initialise_network() tries for up to 120 x 5 s before it gives up
+BOOT_WATCH_SECONDS = 22 * 60  # initialise_network() tries for up to 240 x 5 s before it gives up
 UNPLUGGED_SECONDS = 8  # COM port gone this long after the reset = the operator unplugged the device
 BOOT_PROGRESS = (  # (console text, status shown), in the order main.py gets there
     ("Configured Analog Digital Reference", "Spear restarted and running main.py..."),
@@ -607,9 +684,13 @@ BOOT_PROGRESS = (  # (console text, status shown), in the order main.py gets the
 BOOT_SENT = "[OK] Transmit Success!"  # DataTransmitter.run_session() once the broker has the reading
 BOOT_DEBUG_PROMPT = "Enter Command:"  # main.py's debug mode, entered when the DTR pin (D8) reads low
 BOOT_NO_CERTFILE = "No usable cert/certfile.json"
-BOOT_FAILURES = (  # Each ends in sleep_until_power_cycled(): the spear sleeps until it is power-cycled
+BOOT_FAILURES = (  # Each ends in sleep_until_power_cycled() or stops main.py: the spear does nothing more
+    ("incompatible .mpy file",
+     "The XBee rejected the spear code (\"incompatible .mpy file\"): it was compiled for a different MicroPython than "
+     "this XBee's firmware has, so main.py never started.\n\nThe log shows the XBee firmware. Report it, with the "
+     "log, so the tool can be updated."),
     ("Initial connection failed",
-     "The files were copied fine, but the spear couldn't connect to the cellular network (it tries for about 10 "
+     "The files were copied fine, but the spear couldn't connect to the cellular network (it tries for about 20 "
      "minutes) and has gone to sleep until it's power-cycled.\n\nCheck the antenna and SIM, and that there is LTE-M "
      "coverage here, then power-cycle the spear or provision it again."),
     ("Initial transmission to cloud failed",
@@ -697,12 +778,39 @@ def watch_cell_boot(repl, log, cancelled, progress):
     return "timeout"
 
 
-def flash_cell(port, certfile, log, cancelled, progress=lambda text: None, on_flashed=lambda: None):
+SIM_WAIT_SECONDS = 30  # How long the modem gets to read the SIM after its cellular side is switched on
+
+
+def check_sim(repl, log, cancelled):
+    """
+    Stops provisioning if the modem can't read a SIM. Without one the spear never registers: it sits at AI=0xFF
+    with no signal and the LED flashes red/white for the whole first-connect wait, which looks the same as no
+    coverage. The SIM is read through its ICCID (S#), which stays blank until the modem has found the card.
+    """
+    repl.run("import network; network.Cellular().active(True); xbee.atcmd('AM', 0)")  # S# needs the modem awake
+    deadline = time.time() + SIM_WAIT_SECONDS
+    while True:
+        if cancelled():
+            raise Cancelled()
+        iccid = repl.run("print(xbee.atcmd('S#') or '')").strip()
+        if iccid:
+            log("SIM found (ICCID %s)" % iccid)
+            return iccid
+        if time.time() > deadline:
+            raise ProvisionError("No SIM detected: the modem can't read a SIM card.\n\nPower the spear off, check the "
+                                 "SIM is fitted, pushed fully into its holder and the right way round, then power it "
+                                 "on and provision again.")
+        time.sleep(2)
+
+
+def flash_cell(port, certfile, log, cancelled, progress=lambda text: None, on_flashed=lambda: None, info=None):
     """
     Copies the compiled code and certfile onto the XBee, resets it and follows its start-up (watch_cell_boot).
-    Returns watch_cell_boot()'s result: "sent", "stopped" or "timeout".
+    Returns watch_cell_boot()'s result: "sent", "stopped" or "timeout". info (a dict) gets "firmware", the XBee's
+    firmware, MicroPython and hardware versions, as soon as they are read.
     """
-    out_dir, files = build_cell_files(log)
+    info = {} if info is None else info
+    out_dir = None
     repl = XBeeRepl(port, log)
     try:
         repl.connect(cancelled=cancelled)
@@ -712,8 +820,13 @@ def flash_cell(port, certfile, log, cancelled, progress=lambda text: None, on_fl
             reply = repl.run("print('%X %X' % (xbee.atcmd('VR'), xbee.atcmd('HV')))").split()
             repl.firmware = tuple((reply + ["?", "?"])[:2])
         # The spear code's own version can't be read back (the compiled .mpy files carry none), so only the XBee's
-        firmware = "XBee firmware: %s (hardware %s)" % repl.firmware
+        mpy_version, micropython = xbee_mpy_version(repl)
+        info["firmware"] = "%s (MicroPython %s, hardware %s)" % (repl.firmware[0], micropython, repl.firmware[1])
+        firmware = "XBee firmware: %s" % info["firmware"]
         log(firmware)
+        progress("%s. Checking the SIM..." % firmware)
+        check_sim(repl, log, cancelled)
+        out_dir, files = build_cell_files(log, mpy_version)
         progress("%s. Copying the spear code..." % firmware)
         repl.run("u = ubinascii.unhexlify")
         repl.run("w = lambda b: f.write(b)")
@@ -733,11 +846,22 @@ def flash_cell(port, certfile, log, cancelled, progress=lambda text: None, on_fl
             log("  %d%% copied" % (100 * sent // total))
         repl.run("xbee.atcmd('PS', 1)")  # Run main at power-up
         repl.run("xbee.atcmd('D4', 4)")  # Buzzer pin low output by default (quiet until main.py takes over)
+        for command, value in CELL_NETWORK_SETTINGS:
+            repl.run("xbee.atcmd(%r, %r)" % (command, value))
         repl.run("xbee.atcmd('WR')")
         settings = repl.run("print(xbee.atcmd('AP'), xbee.atcmd('PS'))")
         if settings.split() != ["4", "1"]:
             raise ProvisionError("MicroPython isn't fully enabled on the XBee (AP PS = %s, needs 4 1)." % settings)
         log("Checked: MicroPython enabled (AP=4) and set to run main.py at power-up (PS=1)")
+        for command, value in CELL_NETWORK_SETTINGS:
+            # atcmd gives ints for numbers and bytes for the APN and the 128-bit band mask
+            reply = repl.run("r = xbee.atcmd(%r); print(r.decode() if %r and isinstance(r, bytes) else "
+                             "int.from_bytes(r, 'big') if isinstance(r, bytes) else r)"
+                             % (command, isinstance(value, str))).strip()
+            if reply != str(value):
+                raise ProvisionError("The XBee didn't keep AT%s: it reads %r, needs %r." % (command, reply, value))
+        log("Checked: Telstra network settings saved (%s)"
+            % ", ".join("%s=%s" % (c, hex(v) if c == "BM" else v) for c, v in CELL_NETWORK_SETTINGS))
         log("Files copied. Resetting the XBee...")
         repl.ser.dtr = False  # DTR off (D8 high) so main.py starts normally rather than in debug mode
         repl.ser.write(b"xbee.atcmd('FR')\r")  # Resets the module, so there is no prompt to wait for
@@ -745,7 +869,8 @@ def flash_cell(port, certfile, log, cancelled, progress=lambda text: None, on_fl
         return watch_cell_boot(repl, log, cancelled, progress)
     finally:
         repl.close()
-        shutil.rmtree(out_dir, ignore_errors=True)
+        if out_dir:
+            shutil.rmtree(out_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1389,6 +1514,12 @@ class App:
             cancelled = self.cancel_flag.is_set
             outcome = None
             flashed = [False]
+            xbee_info = {}  # flash_cell fills in "firmware"
+
+            def done(text, state):  # The result banner, with the XBee firmware under it for cellular spears
+                if xbee_info.get("firmware"):
+                    text += "\nXBee firmware: %s" % xbee_info["firmware"]
+                status(text, state)
 
             def on_flashed():
                 flashed[0] = True
@@ -1401,27 +1532,28 @@ class App:
                           % serial_number)
 
             if kind == "cell":
-                outcome = flash_cell(port, certfile, self.log, cancelled, progress=status, on_flashed=on_flashed)
+                outcome = flash_cell(port, certfile, self.log, cancelled, progress=status, on_flashed=on_flashed,
+                                     info=xbee_info)
             else:
                 flash_wifi(port, certfile, self.log, cancelled, progress=status)
                 self.post("notice", "Provisioning complete",
                           "%s is provisioned. You can move on to the next device." % serial_number)
             step(4, "ok")
             if outcome == "sent":
-                status("✓  %s provisioned and online: it sent its first reading to Doover." % serial_number, "ok")
+                done("✓  %s provisioned and online: it sent its first reading to Doover." % serial_number, "ok")
                 self.log("Done. %s is online on %s." % (serial_number, certfile["BROKER_ENDPOINT"]))
             elif outcome in ("stopped", "unplugged", "timeout"):
-                status("✓  %s provisioned. Didn't see it come online (check stopped)." % serial_number, "ok")
+                done("✓  %s provisioned. Didn't see it come online (check stopped)." % serial_number, "ok")
                 self.log("Done. The spear is programmed; the online check stopped before its first reading.")
             else:
-                status("✓  %s provisioned. It connects to Doover on its next wake." % serial_number, "ok")
+                done("✓  %s provisioned. It connects to Doover on its next wake." % serial_number, "ok")
                 self.log("Done. The device connects to %s on its next wake." % certfile["BROKER_ENDPOINT"])
         except Cancelled:
             self.post("step", current[0], "fail")
             status("Stopped. Nothing more was done.", "warn")
             self.log("Stopped by the operator.")
         except NotOnline as e:  # Programmed fine; it just didn't come online while we watched
-            status("✓  %s provisioned, but it didn't come online. See the popup." % serial_number, "warn")
+            done("✓  %s provisioned, but it didn't come online. See the popup." % serial_number, "warn")
             self.log("PROVISIONED, BUT NOT ONLINE: %s" % e)
             self.ask(lambda: messagebox.showwarning("Provisioned, but not online", str(e)))
         except LoginRequired as e:
